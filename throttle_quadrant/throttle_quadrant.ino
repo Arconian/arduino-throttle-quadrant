@@ -4,6 +4,7 @@
 
 //// Debouncing
 #define DEBOUNCE_ITERATIONS 3
+#define BUTTON_DEBOUNCE_MS 5   // a button state counts only after it has been stable for this long
 
 //// Shift reg data
 #define NUMBER_OF_SHIFT_CHIPS 4
@@ -18,7 +19,10 @@
 #define ENCODER_BUTTON_PRESS_TIME 28
 #define SWITCH_BUTTON_PRESS_TIME 50
 #define ENCODER_PUSH_BUTTON_TIME_FOR_OUTPUT_SWITCH 350
-const short ENCODER_SPEED_TIMEFRAME = 16;
+// Fast turning: each step is sent as 64 +/- (1 + n), n = earlier steps in the same direction within
+// ENCODER_SPEED_TIMEFRAME ms (at most ENCODER_SPEED_VALUES_NUM). MobiFlight reports "fast" from 64 +/- 3 on,
+// i.e. when 3 steps fall within the time frame. A longer time frame makes fast easier to reach.
+const short ENCODER_SPEED_TIMEFRAME = 18;
 const short ENCODER_SPEED_VALUES_NUM = 2;
 
 //// Pins
@@ -78,6 +82,8 @@ const short JOY_1 = 1;
 
 BYTES_VAL_T pinValues;
 BYTES_VAL_T oldPinValues;
+BYTES_VAL_T lastRawPinValues;
+unsigned long rawPinValuesChangedAt;
 
 volatile boolean pinAState;
 
@@ -317,10 +323,10 @@ int axisRzLastValues[DEBOUNCE_ITERATIONS];
 #define JOY0_BUTTONS_TOTAL (JOY0_BUTTONS_NUM + JOY0_SWITCH_BUTTONS_NUM + JOY0_ENCODER_PUSH_BUTTONS_NUM + ENCODER_ROTATION_JOY_0_BUTTONS_NUM)
 #define JOY1_BUTTONS_TOTAL (JOY1_BUTTONS_NUM + JOY1_SWITCH_BUTTONS_NUM + JOY1_ENCODER_PUSH_BUTTONS_NUM + ENCODER_ROTATION_JOY_1_BUTTONS_NUM)
 
-Joystick_ Joy(0x04, JOYSTICK_TYPE_JOYSTICK, JOY0_BUTTONS_TOTAL + JOY1_BUTTONS_TOTAL, 0, true, true, true, true, true, true, false, false, false, false, false);
+Joystick_ Joystick(0x04, JOYSTICK_TYPE_JOYSTICK, JOY0_BUTTONS_TOTAL + JOY1_BUTTONS_TOTAL, 0, true, true, true, true, true, true, false, false, false, false, false);
 
-void setJoyButton(short joyIndex, short buttonNumber, bool value) {
-  Joy.setButton(joyIndex == JOY_1 ? JOY0_BUTTONS_TOTAL + buttonNumber : buttonNumber, value);
+void setJoystickButton(short joyIndex, short buttonNumber, bool value) {
+  Joystick.setButton(joyIndex == JOY_1 ? JOY0_BUTTONS_TOTAL + buttonNumber : buttonNumber, value);
 }
 
 BYTES_VAL_T readShiftRegs() {
@@ -417,12 +423,14 @@ void setup() {
   pinValues = readShiftRegs();
   displayPinValues();
   oldPinValues = pinValues;
+  lastRawPinValues = pinValues;
+  rawPinValuesChangedAt = millis();
 
   for (short i = 0; i < ENCODERS_NUM; i++) {
     encoderPushButtons[i].midiPitch = -1;
   }
 
-  Joy.begin();
+  Joystick.begin();
 
   processButtonMode();
   processPotMode();
@@ -437,13 +445,17 @@ void setup() {
 }
 
 void loop() {
-  /* Read the state of all zones.
+  /* Read the state of all zones. A change is taken over only when the inputs have
+     been stable for BUTTON_DEBOUNCE_MS, so a bouncing contact gives one press, not several.
   */
-  pinValues = readShiftRegs();
+  BYTES_VAL_T rawPinValues = readShiftRegs();
+  if (rawPinValues != lastRawPinValues) {
+    lastRawPinValues = rawPinValues;
+    rawPinValuesChangedAt = millis();
+  }
 
-  /* If there was a change in state, display which ones changed.
-  */
-  if (pinValues != oldPinValues) {
+  if (rawPinValues != oldPinValues && millis() - rawPinValuesChangedAt >= BUTTON_DEBOUNCE_MS) {
+    pinValues = rawPinValues;
     displayPinValues();
 
     processButtonMode();
@@ -471,7 +483,7 @@ void processButtons() {
     bool state = ((currentButtonMode & buttonEvents[i].buttonMode) == currentButtonMode) && ((pinValues >> buttonEvents[i].bitNum) & 1);
 
     if (state != buttonEvents[i].previousState) {
-      setJoyButton(buttonEvents[i].joyIndex, buttonEvents[i].buttonNumber, state);
+      setJoystickButton(buttonEvents[i].joyIndex, buttonEvents[i].buttonNumber, state);
 
       if (state) {
         noteOn(buttonEvents[i].midiChannel, buttonEvents[i].midiPitch, 127);
@@ -487,7 +499,7 @@ void processButtons() {
     bool state = ((currentButtonMode & twoWaySwitchEvents[i].buttonMode) == currentButtonMode) && ((pinValues >> twoWaySwitchEvents[i].bitNum) & 1);
     if (state) {
       if (!twoWaySwitchEvents[i].lastState) {
-        setJoyButton(twoWaySwitchEvents[i].joyIndex, twoWaySwitchEvents[i].buttonNumber, state);
+        setJoystickButton(twoWaySwitchEvents[i].joyIndex, twoWaySwitchEvents[i].buttonNumber, state);
 
         noteOn(twoWaySwitchEvents[i].midiChannel, twoWaySwitchEvents[i].midiPitch, 127);
 
@@ -504,13 +516,20 @@ void processButtons() {
     bool isActive = (pinValues >> encoderPushButtons[i].bitNum) & 1;
     if (isActive) {
       if (!encoderPushButtons[i].active) {
-        encoderPushButtons[i].active = true;
+        // activation is also changed by the encoder interrupt, so it is written and read with interrupts off
+        noInterrupts();
         encoderPushButtons[i].activation = (unsigned int)millis();
+        encoderPushButtons[i].active = true;
+        interrupts();
         pressEncoderPushButtonMidi(i);
       }
     } else {
       if (encoderPushButtons[i].active) {
-        if ((unsigned int)millis() - encoderPushButtons[i].activation <= ENCODER_PUSH_BUTTON_TIME_FOR_OUTPUT_SWITCH) {
+        noInterrupts();
+        unsigned int activation = encoderPushButtons[i].activation;
+        interrupts();
+
+        if ((unsigned int)millis() - activation <= ENCODER_PUSH_BUTTON_TIME_FOR_OUTPUT_SWITCH) {
           activateEncoderPushButton(i);
         }
 
@@ -545,7 +564,7 @@ void releaseEncoderPushButtonMidi(short pushButtonIndex) {
 void activateEncoderPushButton(short pushButtonIndex) {
   for (short i = 0; i < JOY0_ENCODER_PUSH_BUTTONS_NUM + JOY1_ENCODER_PUSH_BUTTONS_NUM; i++) {
     if (encoderPushButtonsEvents[i].pushButtonIndex == pushButtonIndex && (currentButtonMode & encoderPushButtonsEvents[i].buttonMode) == currentButtonMode) {
-      setJoyButton(encoderPushButtonsEvents[i].joyIndex, encoderPushButtonsEvents[i].buttonNumber, true);
+      setJoystickButton(encoderPushButtonsEvents[i].joyIndex, encoderPushButtonsEvents[i].buttonNumber, true);
 
       encoderPushButtonsEvents[i].active = true;
       encoderPushButtonsEvents[i].activation = (unsigned int)millis();
@@ -600,7 +619,7 @@ void processPots() {
   if (axisDebounceCounter == DEBOUNCE_ITERATIONS) {
     axisXValue = getAverage(axisXLastValues, DEBOUNCE_ITERATIONS);
     if (axisXValue != oldAxisXValue) {
-      Joy.setXAxis(axisXValue);
+      Joystick.setXAxis(axisXValue);
 
       short midiValue = map(axisXValue, 0, 1023, 0, 127);
       if (midiValue != oldAxisXMidiValue) {
@@ -615,7 +634,7 @@ void processPots() {
     }
     axisYValue = getAverage(axisYLastValues, DEBOUNCE_ITERATIONS);
     if (axisYValue != oldAxisYValue) {
-      Joy.setYAxis(axisYValue);
+      Joystick.setYAxis(axisYValue);
 
       short midiValue = map(axisYValue, 0, 1023, 0, 127);
       if (midiValue != oldAxisYMidiValue) {
@@ -628,7 +647,7 @@ void processPots() {
     }
     axisZValue = getAverage(axisZLastValues, DEBOUNCE_ITERATIONS);
     if (axisZValue != oldAxisZValue) {
-      Joy.setZAxis(axisZValue);
+      Joystick.setZAxis(axisZValue);
 
       short midiValue = map(axisZValue, 0, 1023, 0, 127);
       if (midiValue != oldAxisZMidiValue) {
@@ -641,7 +660,7 @@ void processPots() {
     }
     axisRxValue = getAverage(axisRxLastValues, DEBOUNCE_ITERATIONS);
     if (axisRxValue != oldAxisRxValue) {
-      Joy.setRxAxis(axisRxValue);
+      Joystick.setRxAxis(axisRxValue);
 
       short midiValue = map(axisRxValue, 0, 1023, 0, 127);
       if (midiValue != oldAxisRxMidiValue) {
@@ -654,7 +673,7 @@ void processPots() {
     }
     axisRyValue = getAverage(axisRyLastValues, DEBOUNCE_ITERATIONS);
     if (axisRyValue != oldAxisRyValue) {
-      Joy.setRyAxis(axisRyValue);
+      Joystick.setRyAxis(axisRyValue);
 
       short midiValue = map(axisRyValue, 0, 1023, 0, 127);
       if (midiValue != oldAxisRyMidiValue) {
@@ -667,7 +686,7 @@ void processPots() {
     }
     axisRzValue = getAverage(axisRzLastValues, DEBOUNCE_ITERATIONS);
     if (axisRzValue != oldAxisRzValue) {
-      Joy.setRzAxis(axisRzValue);
+      Joystick.setRzAxis(axisRzValue);
 
       short midiValue = map(axisRzValue, 0, 1023, 0, 127);
       if (midiValue != oldAxisRzMidiValue) {
@@ -737,7 +756,7 @@ void processEncoderRotation(short encoderIndex, short rotation) {
   for (int i = 0; i < ENCODER_ROTATION_JOY_0_BUTTONS_NUM + ENCODER_ROTATION_JOY_1_BUTTONS_NUM; i++) {
     if (encoderRotationToJoyButtons[i].encoderIndex == encoderIndex && encoderRotationToJoyButtons[i].direction == rotation && encoderRotationToJoyButtons[i].pushButtonValue == encoderPushButtons[encoderIndex].active && (currentButtonMode & encoderRotationToJoyButtons[i].buttonMode) == currentButtonMode) {
       if (!encoderRotationToJoyButtons[i].active) {
-        setJoyButton(encoderRotationToJoyButtons[i].joyIndex, encoderRotationToJoyButtons[i].buttonNumber, 1);
+        setJoystickButton(encoderRotationToJoyButtons[i].joyIndex, encoderRotationToJoyButtons[i].buttonNumber, 1);
         encoderRotationToJoyButtons[i].active = true;
         encoderRotationToJoyButtons[i].activation = (unsigned int)millis();
       }
@@ -761,7 +780,7 @@ void processEncoderRotation(short encoderIndex, short rotation) {
 void deactivateEncoderButtons() {
   for (int i = 0; i < ENCODER_ROTATION_JOY_0_BUTTONS_NUM + ENCODER_ROTATION_JOY_1_BUTTONS_NUM; i++) {
     if (encoderRotationToJoyButtons[i].active && (unsigned int)millis() - encoderRotationToJoyButtons[i].activation >= ENCODER_BUTTON_PRESS_TIME) {
-      setJoyButton(encoderRotationToJoyButtons[i].joyIndex, encoderRotationToJoyButtons[i].buttonNumber, 0);
+      setJoystickButton(encoderRotationToJoyButtons[i].joyIndex, encoderRotationToJoyButtons[i].buttonNumber, 0);
       encoderRotationToJoyButtons[i].active = false;
     }
   }
@@ -770,7 +789,7 @@ void deactivateEncoderButtons() {
 void deactivateSwitchButtons() {
   for (int i = 0; i < JOY0_SWITCH_BUTTONS_NUM + JOY1_SWITCH_BUTTONS_NUM; i++) {
     if (twoWaySwitchEvents[i].active && (unsigned int)millis() - twoWaySwitchEvents[i].activation >= SWITCH_BUTTON_PRESS_TIME) {
-      setJoyButton(twoWaySwitchEvents[i].joyIndex, twoWaySwitchEvents[i].buttonNumber, 0);
+      setJoystickButton(twoWaySwitchEvents[i].joyIndex, twoWaySwitchEvents[i].buttonNumber, 0);
 
       noteOff(twoWaySwitchEvents[i].midiChannel, twoWaySwitchEvents[i].midiPitch, 0);
 
@@ -782,7 +801,7 @@ void deactivateSwitchButtons() {
 void deactivateEncoderPushButtons() {
   for (int i = 0; i < JOY0_ENCODER_PUSH_BUTTONS_NUM + JOY1_ENCODER_PUSH_BUTTONS_NUM; i++) {
     if (encoderPushButtonsEvents[i].active && (unsigned int)millis() - encoderPushButtonsEvents[i].activation >= SWITCH_BUTTON_PRESS_TIME) {
-      setJoyButton(encoderPushButtonsEvents[i].joyIndex, encoderPushButtonsEvents[i].buttonNumber, 0);
+      setJoystickButton(encoderPushButtonsEvents[i].joyIndex, encoderPushButtonsEvents[i].buttonNumber, 0);
 
       encoderPushButtonsEvents[i].active = false;
     }
@@ -800,15 +819,14 @@ void addEncoderHistoryValue(short encoderIndex, short direction) {
 void cleanEncoderHistories() {
   unsigned int now = millis();
 
+  // the encoder interrupt adds to these histories, so they are changed here with interrupts off
+  noInterrupts();
   for (short i = 0; i < ENCODERS_NUM; i++) {
-    for (short y = 0; y < encoderSpeedHistory[i].size(); y++) {
-      if (now - encoderSpeedHistory[i].at(y).timeTriggered <= ENCODER_SPEED_TIMEFRAME) {
-        break;
-      }
-
-      encoderSpeedHistory[i].remove(y);
+    while (encoderSpeedHistory[i].size() > 0 && now - encoderSpeedHistory[i].at(0).timeTriggered > ENCODER_SPEED_TIMEFRAME) {
+      encoderSpeedHistory[i].remove(0);
     }
   }
+  interrupts();
 }
 
 short calculateEncoderVelocity(short encoderIndex, short direction) {
