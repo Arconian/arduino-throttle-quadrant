@@ -51,21 +51,21 @@
     },
     {
       "Label": "Encoder % - Layer Blue",
-      "LabelIds": [ "1", "1 Pushed", "2", "2 Pushed", "3", "3 Pushed", "4", "4 Pushed", "5", "5 Pushed" ],
+      "LabelIds": [ "1", "2", "3", "4", "5" ],
       "Layer": "Blue",
       "InputType": "EndlessKnob",
       "MessageType": "CC",
       "MessageChannel": 11,
-      "MessageIds": [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 ]
+      "MessageIds": [ 0, 2, 4, 6, 8 ]
     },
     {
       "Label": "Encoder % - Layer Green",
-      "LabelIds": [ "2", "2 Pushed", "3", "3 Pushed", "4", "4 Pushed", "5", "5 Pushed" ],
+      "LabelIds": [ "2", "3", "4", "5" ],
       "Layer": "Green",
       "InputType": "EndlessKnob",
       "MessageType": "CC",
       "MessageChannel": 11,
-      "MessageIds": [ 10, 11, 12, 13, 14, 15, 16, 17 ]
+      "MessageIds": [ 10, 12, 14, 16 ]
     },
     {
       "Label": "Slider %",
