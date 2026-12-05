@@ -83,6 +83,7 @@ BYTES_VAL_T pinValues;
 BYTES_VAL_T oldPinValues;
 BYTES_VAL_T lastRawPinValues;
 unsigned long rawPinValuesChangedAt;
+BYTES_VAL_T usedInputBits;   // shift register bits that something is connected to (see findUsedInputBits)
 
 volatile boolean pinAState;
 
@@ -311,8 +312,24 @@ short oldAxisMidiValues[AXES_NUM] = { -1, -1, -1, -1, -1, -1 };
 
 Joystick_ Joystick(0x04, JOYSTICK_TYPE_JOYSTICK, JOY0_BUTTONS_TOTAL + JOY1_BUTTONS_TOTAL, 0, true, true, true, true, true, true, false, false, false, false, false);
 
+// The joystick report is sent once per loop pass, from loop() only (see sendJoystickState).
+// Buttons are set both from loop() and from the encoder interrupt, so a button change is made
+// with interrupts off; otherwise the two could overwrite each other's bits.
+volatile bool joystickChanged = false;
+
 void setJoystickButton(short joyIndex, short buttonNumber, bool value) {
+  uint8_t oldSREG = SREG;
+  cli();
   Joystick.setButton(joyIndex == JOY_1 ? JOY0_BUTTONS_TOTAL + buttonNumber : buttonNumber, value);
+  joystickChanged = true;
+  SREG = oldSREG;
+}
+
+void sendJoystickState() {
+  if (!joystickChanged) return;
+
+  joystickChanged = false;   // cleared first: a change made while sending is sent next pass
+  Joystick.sendState();
 }
 
 BYTES_VAL_T readShiftRegs() {
@@ -347,6 +364,24 @@ BYTES_VAL_T readShiftRegs() {
   return (bytesVal);
 }
 
+
+// Unused shift register inputs are ignored: if one of them is not tied to a fixed level and
+// flickers, the debounce would otherwise never see a stable state and no input would get through.
+BYTES_VAL_T findUsedInputBits() {
+  BYTES_VAL_T bits = (1UL << BUTTON_MODE_BIT) | (1UL << POT_MODE_BIT);
+
+  for (int i = 0; i < JOY0_BUTTONS_NUM + JOY1_BUTTONS_NUM; i++) {
+    bits |= 1UL << buttonEvents[i].bitNum;
+  }
+  for (int i = 0; i < JOY0_SWITCH_BUTTONS_NUM + JOY1_SWITCH_BUTTONS_NUM; i++) {
+    bits |= 1UL << twoWaySwitchEvents[i].bitNum;
+  }
+  for (int i = 0; i < ENCODERS_NUM; i++) {
+    bits |= 1UL << encoderPushButtons[i].bitNum;
+  }
+
+  return bits;
+}
 
 void displayPinValues() {
 #ifdef DEBUG
@@ -406,7 +441,8 @@ void setup() {
 
   /* Read in and display the pin states at startup.
   */
-  pinValues = readShiftRegs();
+  usedInputBits = findUsedInputBits();
+  pinValues = readShiftRegs() & usedInputBits;
   displayPinValues();
   oldPinValues = pinValues;
   lastRawPinValues = pinValues;
@@ -416,7 +452,7 @@ void setup() {
     encoderPushButtons[i].midiPitch = -1;
   }
 
-  Joystick.begin();
+  Joystick.begin(false);   // no automatic report on every change, see sendJoystickState()
 
   processButtonMode();
   processPotMode();
@@ -434,7 +470,7 @@ void loop() {
   /* Read the state of all zones. A change is taken over only when the inputs have
      been stable for BUTTON_DEBOUNCE_MS, so a bouncing contact gives one press, not several.
   */
-  BYTES_VAL_T rawPinValues = readShiftRegs();
+  BYTES_VAL_T rawPinValues = readShiftRegs() & usedInputBits;
   if (rawPinValues != lastRawPinValues) {
     lastRawPinValues = rawPinValues;
     rawPinValuesChangedAt = millis();
@@ -458,6 +494,7 @@ void loop() {
   deactivateEncoderPushButtons();
   cleanEncoderHistories();
 
+  sendJoystickState();
   MidiUSB.flush();
 
   // Joystick1.sendState();
@@ -601,6 +638,7 @@ void processPots() {
     if (axisValue == oldAxisValues[axis]) continue;
 
     setJoystickAxis(axis, axisValue);
+    joystickChanged = true;
 
     short midiValue = map(axisValue, 0, 1023, 0, 127);
     if (midiValue != oldAxisMidiValues[axis]) {
@@ -707,10 +745,14 @@ void processEncoderRotation(short encoderIndex, short rotation) {
 
 void deactivateEncoderButtons() {
   for (int i = 0; i < ENCODER_ROTATION_JOY_0_BUTTONS_NUM + ENCODER_ROTATION_JOY_1_BUTTONS_NUM; i++) {
+    // the encoder interrupt presses these buttons, so releasing one is done with interrupts off;
+    // otherwise a step landing between the release and active = false would be lost
+    noInterrupts();
     if (encoderRotationToJoyButtons[i].active && (unsigned int)millis() - encoderRotationToJoyButtons[i].activation >= ENCODER_BUTTON_PRESS_TIME) {
       setJoystickButton(encoderRotationToJoyButtons[i].joyIndex, encoderRotationToJoyButtons[i].buttonNumber, 0);
       encoderRotationToJoyButtons[i].active = false;
     }
+    interrupts();
   }
 }
 
@@ -745,10 +787,9 @@ void addEncoderHistoryValue(short encoderIndex, short direction) {
 }
 
 void cleanEncoderHistories() {
-  unsigned int now = millis();
-
   // the encoder interrupt adds to these histories, so they are changed here with interrupts off
   noInterrupts();
+  unsigned int now = millis();
   for (short i = 0; i < ENCODERS_NUM; i++) {
     while (encoderSpeedHistory[i].size() > 0 && now - encoderSpeedHistory[i].at(0).timeTriggered > ENCODER_SPEED_TIMEFRAME) {
       encoderSpeedHistory[i].remove(0);
