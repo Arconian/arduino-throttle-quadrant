@@ -3,7 +3,6 @@
 #include <Vector.h>
 
 //// Debouncing
-#define DEBOUNCE_ITERATIONS 3
 #define BUTTON_DEBOUNCE_MS 5   // a button state counts only after it has been stable for this long
 
 //// Shift reg data
@@ -297,26 +296,13 @@ Vector<EncoderValueHistory> encoderSpeedHistory[ENCODERS_NUM] = {
   Vector<EncoderValueHistory>(encoderSpeedStorages[4]),
 };
 
-int oldAxisXValue = -1;
-int oldAxisYValue = -1;
-int oldAxisZValue = -1;
-int oldAxisRxValue = -1;
-int oldAxisRyValue = -1;
-int oldAxisRzValue = -1;
-short oldAxisXMidiValue = -1;
-short oldAxisYMidiValue = -1;
-short oldAxisZMidiValue = -1;
-short oldAxisRxMidiValue = -1;
-short oldAxisRyMidiValue = -1;
-short oldAxisRzMidiValue = -1;
+//// Pots / axes X, Y, Z, Rx, Ry, Rz (MIDI CC 30 - 35)
+#define AXES_NUM 6
+#define POT_SMOOTHING 4   // each reading moves an axis 1/POT_SMOOTHING of the way to the new reading: higher = calmer but slower
 
-int axisDebounceCounter = 0;
-int axisXLastValues[DEBOUNCE_ITERATIONS];
-int axisYLastValues[DEBOUNCE_ITERATIONS];
-int axisZLastValues[DEBOUNCE_ITERATIONS];
-int axisRxLastValues[DEBOUNCE_ITERATIONS];
-int axisRyLastValues[DEBOUNCE_ITERATIONS];
-int axisRzLastValues[DEBOUNCE_ITERATIONS];
+int smoothedAxisValues[AXES_NUM] = { -1, -1, -1, -1, -1, -1 };   // axis value * 16, -1 until the first reading
+int oldAxisValues[AXES_NUM] = { -1, -1, -1, -1, -1, -1 };
+short oldAxisMidiValues[AXES_NUM] = { -1, -1, -1, -1, -1, -1 };
 
 // One joystick with all buttons. The former second joystick (JOY_1, encoder rotations) now
 // follows the buttons of JOY_0: its button n is button JOY0_BUTTONS_TOTAL + n.
@@ -599,119 +585,61 @@ void processLeds() {
 }
 
 void processPots() {
-  int axisXValue = analogRead(POT1_PIN);
-  int axisYValue = currentPotMode == POT_MODE_ALL ? analogRead(POT2_PIN) : analogRead(POT4_PIN);
-  int axisZValue = currentPotMode == POT_MODE_ALL ? analogRead(POT3_PIN) : analogRead(POT2_PIN);
-  int axisRxValue = currentPotMode == POT_MODE_ALL ? analogRead(POT4_PIN) : analogRead(POT5_PIN);
-  int axisRyValue = currentPotMode == POT_MODE_ALL ? analogRead(POT5_PIN) : analogRead(POT3_PIN);
-  int axisRzValue = analogRead(POT6_PIN);
+  // pot for each axis X, Y, Z, Rx, Ry, Rz; POT_MODE_3 uses pots 2 to 5 in a different order
+  bool allPots = currentPotMode == POT_MODE_ALL;
+  const uint8_t axisPins[AXES_NUM] = {
+    POT1_PIN,
+    allPots ? POT2_PIN : POT4_PIN,
+    allPots ? POT3_PIN : POT2_PIN,
+    allPots ? POT4_PIN : POT5_PIN,
+    allPots ? POT5_PIN : POT3_PIN,
+    POT6_PIN
+  };
 
-  axisXLastValues[axisDebounceCounter] = axisXValue;
-  axisYLastValues[axisDebounceCounter] = axisYValue;
-  axisZLastValues[axisDebounceCounter] = axisZValue;
-  axisRxLastValues[axisDebounceCounter] = axisRxValue;
-  axisRyLastValues[axisDebounceCounter] = axisRyValue;
-  axisRzLastValues[axisDebounceCounter] = axisRzValue;
+  for (short axis = 0; axis < AXES_NUM; axis++) {
+    int axisValue = smoothAxis(axis, readPot(axisPins[axis]));
+    if (axisValue == oldAxisValues[axis]) continue;
 
-  axisDebounceCounter++;
+    setJoystickAxis(axis, axisValue);
 
-  short midiValue;
-  if (axisDebounceCounter == DEBOUNCE_ITERATIONS) {
-    axisXValue = getAverage(axisXLastValues, DEBOUNCE_ITERATIONS);
-    if (axisXValue != oldAxisXValue) {
-      Joystick.setXAxis(axisXValue);
-
-      short midiValue = map(axisXValue, 0, 1023, 0, 127);
-      if (midiValue != oldAxisXMidiValue) {
-        controlChange(10, 30, midiValue);
-
-        oldAxisXMidiValue = midiValue;
-      }
-
-      oldAxisXValue = axisXValue;
-
-      //Serial.println(axisXValue);
-    }
-    axisYValue = getAverage(axisYLastValues, DEBOUNCE_ITERATIONS);
-    if (axisYValue != oldAxisYValue) {
-      Joystick.setYAxis(axisYValue);
-
-      short midiValue = map(axisYValue, 0, 1023, 0, 127);
-      if (midiValue != oldAxisYMidiValue) {
-        controlChange(10, 31, midiValue);
-
-        oldAxisYMidiValue = midiValue;
-      }
-
-      oldAxisYValue = axisYValue;
-    }
-    axisZValue = getAverage(axisZLastValues, DEBOUNCE_ITERATIONS);
-    if (axisZValue != oldAxisZValue) {
-      Joystick.setZAxis(axisZValue);
-
-      short midiValue = map(axisZValue, 0, 1023, 0, 127);
-      if (midiValue != oldAxisZMidiValue) {
-        controlChange(10, 32, midiValue);
-
-        oldAxisZMidiValue = midiValue;
-      }
-
-      oldAxisZValue = axisZValue;
-    }
-    axisRxValue = getAverage(axisRxLastValues, DEBOUNCE_ITERATIONS);
-    if (axisRxValue != oldAxisRxValue) {
-      Joystick.setRxAxis(axisRxValue);
-
-      short midiValue = map(axisRxValue, 0, 1023, 0, 127);
-      if (midiValue != oldAxisRxMidiValue) {
-        controlChange(10, 33, midiValue);
-
-        oldAxisRxMidiValue = midiValue;
-      }
-
-      oldAxisRxValue = axisRxValue;
-    }
-    axisRyValue = getAverage(axisRyLastValues, DEBOUNCE_ITERATIONS);
-    if (axisRyValue != oldAxisRyValue) {
-      Joystick.setRyAxis(axisRyValue);
-
-      short midiValue = map(axisRyValue, 0, 1023, 0, 127);
-      if (midiValue != oldAxisRyMidiValue) {
-        controlChange(10, 34, midiValue);
-
-        oldAxisRyMidiValue = midiValue;
-      }
-
-      oldAxisRyValue = axisRyValue;
-    }
-    axisRzValue = getAverage(axisRzLastValues, DEBOUNCE_ITERATIONS);
-    if (axisRzValue != oldAxisRzValue) {
-      Joystick.setRzAxis(axisRzValue);
-
-      short midiValue = map(axisRzValue, 0, 1023, 0, 127);
-      if (midiValue != oldAxisRzMidiValue) {
-        controlChange(10, 35, midiValue);
-
-        oldAxisRzMidiValue = midiValue;
-      }
-
-      oldAxisRzValue = axisRzValue;
+    short midiValue = map(axisValue, 0, 1023, 0, 127);
+    if (midiValue != oldAxisMidiValues[axis]) {
+      controlChange(10, 30 + axis, midiValue);
+      oldAxisMidiValues[axis] = midiValue;
     }
 
-    axisDebounceCounter = 0;
+    oldAxisValues[axis] = axisValue;
   }
 }
 
-int getAverage(int arr[], int size) {
-  int i, sum = 0;
-  float avg;
+// The first reading after the ADC switches to another pin is often off (the input has not
+// settled yet), so every pot is read twice and the first reading is thrown away.
+int readPot(uint8_t pin) {
+  analogRead(pin);
+  return analogRead(pin);
+}
 
-  for (i = 0; i < size; ++i) {
-    sum += arr[i];
+// Running average: each reading moves the axis 1/POT_SMOOTHING of the way. Kept in 1/16 steps
+// so that small movements are not lost to integer rounding.
+int smoothAxis(short axis, int reading) {
+  if (smoothedAxisValues[axis] < 0) {
+    smoothedAxisValues[axis] = reading * 16;
+  } else {
+    smoothedAxisValues[axis] += (reading * 16 - smoothedAxisValues[axis]) / POT_SMOOTHING;
   }
-  avg = float(sum) / size;
 
-  return round(avg);
+  return (smoothedAxisValues[axis] + 8) / 16;
+}
+
+void setJoystickAxis(short axis, int value) {
+  switch (axis) {
+    case 0: Joystick.setXAxis(value); break;
+    case 1: Joystick.setYAxis(value); break;
+    case 2: Joystick.setZAxis(value); break;
+    case 3: Joystick.setRxAxis(value); break;
+    case 4: Joystick.setRyAxis(value); break;
+    case 5: Joystick.setRzAxis(value); break;
+  }
 }
 
 void processEncoder1() {
