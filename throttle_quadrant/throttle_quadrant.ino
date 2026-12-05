@@ -89,6 +89,8 @@ struct EncoderPushButton {
   short encoderIndex;
   bool active;
   unsigned int activation;
+  short midiPitch;    // MIDI note sent on press, -1 = none (released with the same note even if the mode changes)
+  byte midiChannel;
 };
 
 EncoderPushButton encoderPushButtons[ENCODERS_NUM] = {
@@ -252,34 +254,26 @@ EncoderRotationToJoy encoderRotationToJoyButtons[ENCODER_ROTATION_JOY_0_BUTTONS_
   { 4, ROTATION_RIGHT, true, BUTTON_MODE_2, JOY_1, 35 },
 };
 
+// MIDI: turning always sends the same control, pushed or not. Push + turn is done in MobiFlight
+// (the push buttons send a real press and release). The joystick keeps its own push + turn buttons.
 struct EncoderRotationToMidi {
   short encoderIndex;
-  bool pushButtonValue;
   short buttonMode;
   short channel;
   short control;
 };
 
-#define ENCODER_ROTATION_MIDI_COMMANDS_NUM 18
+#define ENCODER_ROTATION_MIDI_COMMANDS_NUM 9
 EncoderRotationToMidi encoderRotationToMidiCommands[ENCODER_ROTATION_MIDI_COMMANDS_NUM] = {
-  { 0, false, BUTTON_MODE_BOTH, 10, 0 },
-  { 0, true, BUTTON_MODE_BOTH, 10, 1 },
-  { 1, false, BUTTON_MODE_1, 10, 2 },
-  { 1, true, BUTTON_MODE_1, 10, 3 },
-  { 2, false, BUTTON_MODE_1, 10, 4 },
-  { 2, true, BUTTON_MODE_1, 10, 5 },
-  { 3, false, BUTTON_MODE_1, 10, 6 },
-  { 3, true, BUTTON_MODE_1, 10, 7 },
-  { 4, false, BUTTON_MODE_1, 10, 8 },
-  { 4, true, BUTTON_MODE_1, 10, 9 },
-  { 1, false, BUTTON_MODE_2, 10, 10 },
-  { 1, true, BUTTON_MODE_2, 10, 11 },
-  { 2, false, BUTTON_MODE_2, 10, 12 },
-  { 2, true, BUTTON_MODE_2, 10, 13 },
-  { 3, false, BUTTON_MODE_2, 10, 14 },
-  { 3, true, BUTTON_MODE_2, 10, 15 },
-  { 4, false, BUTTON_MODE_2, 10, 16 },
-  { 4, true, BUTTON_MODE_2, 10, 17 },
+  { 0, BUTTON_MODE_BOTH, 10, 0 },
+  { 1, BUTTON_MODE_1, 10, 2 },
+  { 2, BUTTON_MODE_1, 10, 4 },
+  { 3, BUTTON_MODE_1, 10, 6 },
+  { 4, BUTTON_MODE_1, 10, 8 },
+  { 1, BUTTON_MODE_2, 10, 10 },
+  { 2, BUTTON_MODE_2, 10, 12 },
+  { 3, BUTTON_MODE_2, 10, 14 },
+  { 4, BUTTON_MODE_2, 10, 16 },
 };
 
 struct EncoderValueHistory {
@@ -318,10 +312,16 @@ int axisRxLastValues[DEBOUNCE_ITERATIONS];
 int axisRyLastValues[DEBOUNCE_ITERATIONS];
 int axisRzLastValues[DEBOUNCE_ITERATIONS];
 
-Joystick_ Joysticks[2]{
-  Joystick_(0x04, JOYSTICK_TYPE_JOYSTICK, JOY0_BUTTONS_NUM + JOY0_SWITCH_BUTTONS_NUM + JOY0_ENCODER_PUSH_BUTTONS_NUM + ENCODER_ROTATION_JOY_0_BUTTONS_NUM, 0, true, true, true, true, true, true, false, false, false, false, false),
-  Joystick_(0x05, JOYSTICK_TYPE_JOYSTICK, JOY1_BUTTONS_NUM + JOY1_SWITCH_BUTTONS_NUM + JOY1_ENCODER_PUSH_BUTTONS_NUM + ENCODER_ROTATION_JOY_1_BUTTONS_NUM, 0, false, false, false, false, false, false, false, false, false, false, false),
-};
+// One joystick with all buttons. The former second joystick (JOY_1, encoder rotations) now
+// follows the buttons of JOY_0: its button n is button JOY0_BUTTONS_TOTAL + n.
+#define JOY0_BUTTONS_TOTAL (JOY0_BUTTONS_NUM + JOY0_SWITCH_BUTTONS_NUM + JOY0_ENCODER_PUSH_BUTTONS_NUM + ENCODER_ROTATION_JOY_0_BUTTONS_NUM)
+#define JOY1_BUTTONS_TOTAL (JOY1_BUTTONS_NUM + JOY1_SWITCH_BUTTONS_NUM + JOY1_ENCODER_PUSH_BUTTONS_NUM + ENCODER_ROTATION_JOY_1_BUTTONS_NUM)
+
+Joystick_ Joy(0x04, JOYSTICK_TYPE_JOYSTICK, JOY0_BUTTONS_TOTAL + JOY1_BUTTONS_TOTAL, 0, true, true, true, true, true, true, false, false, false, false, false);
+
+void setJoyButton(short joyIndex, short buttonNumber, bool value) {
+  Joy.setButton(joyIndex == JOY_1 ? JOY0_BUTTONS_TOTAL + buttonNumber : buttonNumber, value);
+}
 
 BYTES_VAL_T readShiftRegs() {
   long bitVal;
@@ -418,8 +418,11 @@ void setup() {
   displayPinValues();
   oldPinValues = pinValues;
 
-  Joysticks[0].begin();
-  Joysticks[1].begin();
+  for (short i = 0; i < ENCODERS_NUM; i++) {
+    encoderPushButtons[i].midiPitch = -1;
+  }
+
+  Joy.begin();
 
   processButtonMode();
   processPotMode();
@@ -468,7 +471,7 @@ void processButtons() {
     bool state = ((currentButtonMode & buttonEvents[i].buttonMode) == currentButtonMode) && ((pinValues >> buttonEvents[i].bitNum) & 1);
 
     if (state != buttonEvents[i].previousState) {
-      Joysticks[buttonEvents[i].joyIndex].setButton(buttonEvents[i].buttonNumber, state);
+      setJoyButton(buttonEvents[i].joyIndex, buttonEvents[i].buttonNumber, state);
 
       if (state) {
         noteOn(buttonEvents[i].midiChannel, buttonEvents[i].midiPitch, 127);
@@ -484,7 +487,7 @@ void processButtons() {
     bool state = ((currentButtonMode & twoWaySwitchEvents[i].buttonMode) == currentButtonMode) && ((pinValues >> twoWaySwitchEvents[i].bitNum) & 1);
     if (state) {
       if (!twoWaySwitchEvents[i].lastState) {
-        Joysticks[twoWaySwitchEvents[i].joyIndex].setButton(twoWaySwitchEvents[i].buttonNumber, state);
+        setJoyButton(twoWaySwitchEvents[i].joyIndex, twoWaySwitchEvents[i].buttonNumber, state);
 
         noteOn(twoWaySwitchEvents[i].midiChannel, twoWaySwitchEvents[i].midiPitch, 127);
 
@@ -503,6 +506,7 @@ void processButtons() {
       if (!encoderPushButtons[i].active) {
         encoderPushButtons[i].active = true;
         encoderPushButtons[i].activation = (unsigned int)millis();
+        pressEncoderPushButtonMidi(i);
       }
     } else {
       if (encoderPushButtons[i].active) {
@@ -510,20 +514,38 @@ void processButtons() {
           activateEncoderPushButton(i);
         }
 
+        releaseEncoderPushButtonMidi(i);
         encoderPushButtons[i].active = false;
       }
     }
   }
 }
 
+// MIDI: real press and release, sent right away. The note of the mode active at the press is
+// remembered, so the release goes to the same note even if the mode switch moved meanwhile.
+void pressEncoderPushButtonMidi(short pushButtonIndex) {
+  for (short i = 0; i < JOY0_ENCODER_PUSH_BUTTONS_NUM + JOY1_ENCODER_PUSH_BUTTONS_NUM; i++) {
+    if (encoderPushButtonsEvents[i].pushButtonIndex == pushButtonIndex && (currentButtonMode & encoderPushButtonsEvents[i].buttonMode) == currentButtonMode) {
+      noteOn(encoderPushButtonsEvents[i].midiChannel, encoderPushButtonsEvents[i].midiPitch, 127);
+      encoderPushButtons[pushButtonIndex].midiPitch = encoderPushButtonsEvents[i].midiPitch;
+      encoderPushButtons[pushButtonIndex].midiChannel = encoderPushButtonsEvents[i].midiChannel;
+      return;
+    }
+  }
+}
+
+void releaseEncoderPushButtonMidi(short pushButtonIndex) {
+  if (encoderPushButtons[pushButtonIndex].midiPitch < 0) return;
+
+  noteOff(encoderPushButtons[pushButtonIndex].midiChannel, encoderPushButtons[pushButtonIndex].midiPitch, 0);
+  encoderPushButtons[pushButtonIndex].midiPitch = -1;
+}
+
+// Joystick: a short press (no rotation) gives a short button pulse, as before.
 void activateEncoderPushButton(short pushButtonIndex) {
   for (short i = 0; i < JOY0_ENCODER_PUSH_BUTTONS_NUM + JOY1_ENCODER_PUSH_BUTTONS_NUM; i++) {
     if (encoderPushButtonsEvents[i].pushButtonIndex == pushButtonIndex && (currentButtonMode & encoderPushButtonsEvents[i].buttonMode) == currentButtonMode) {
-      // Joy
-      Joysticks[encoderPushButtonsEvents[i].joyIndex].setButton(encoderPushButtonsEvents[i].buttonNumber, true);
-
-      //Midi
-      noteOn(encoderPushButtonsEvents[i].midiChannel, encoderPushButtonsEvents[i].midiPitch, 127);
+      setJoyButton(encoderPushButtonsEvents[i].joyIndex, encoderPushButtonsEvents[i].buttonNumber, true);
 
       encoderPushButtonsEvents[i].active = true;
       encoderPushButtonsEvents[i].activation = (unsigned int)millis();
@@ -578,7 +600,7 @@ void processPots() {
   if (axisDebounceCounter == DEBOUNCE_ITERATIONS) {
     axisXValue = getAverage(axisXLastValues, DEBOUNCE_ITERATIONS);
     if (axisXValue != oldAxisXValue) {
-      Joysticks[0].setXAxis(axisXValue);
+      Joy.setXAxis(axisXValue);
 
       short midiValue = map(axisXValue, 0, 1023, 0, 127);
       if (midiValue != oldAxisXMidiValue) {
@@ -593,7 +615,7 @@ void processPots() {
     }
     axisYValue = getAverage(axisYLastValues, DEBOUNCE_ITERATIONS);
     if (axisYValue != oldAxisYValue) {
-      Joysticks[0].setYAxis(axisYValue);
+      Joy.setYAxis(axisYValue);
 
       short midiValue = map(axisYValue, 0, 1023, 0, 127);
       if (midiValue != oldAxisYMidiValue) {
@@ -606,7 +628,7 @@ void processPots() {
     }
     axisZValue = getAverage(axisZLastValues, DEBOUNCE_ITERATIONS);
     if (axisZValue != oldAxisZValue) {
-      Joysticks[0].setZAxis(axisZValue);
+      Joy.setZAxis(axisZValue);
 
       short midiValue = map(axisZValue, 0, 1023, 0, 127);
       if (midiValue != oldAxisZMidiValue) {
@@ -619,7 +641,7 @@ void processPots() {
     }
     axisRxValue = getAverage(axisRxLastValues, DEBOUNCE_ITERATIONS);
     if (axisRxValue != oldAxisRxValue) {
-      Joysticks[0].setRxAxis(axisRxValue);
+      Joy.setRxAxis(axisRxValue);
 
       short midiValue = map(axisRxValue, 0, 1023, 0, 127);
       if (midiValue != oldAxisRxMidiValue) {
@@ -632,7 +654,7 @@ void processPots() {
     }
     axisRyValue = getAverage(axisRyLastValues, DEBOUNCE_ITERATIONS);
     if (axisRyValue != oldAxisRyValue) {
-      Joysticks[0].setRyAxis(axisRyValue);
+      Joy.setRyAxis(axisRyValue);
 
       short midiValue = map(axisRyValue, 0, 1023, 0, 127);
       if (midiValue != oldAxisRyMidiValue) {
@@ -645,7 +667,7 @@ void processPots() {
     }
     axisRzValue = getAverage(axisRzLastValues, DEBOUNCE_ITERATIONS);
     if (axisRzValue != oldAxisRzValue) {
-      Joysticks[0].setRzAxis(axisRzValue);
+      Joy.setRzAxis(axisRzValue);
 
       short midiValue = map(axisRzValue, 0, 1023, 0, 127);
       if (midiValue != oldAxisRzMidiValue) {
@@ -715,7 +737,7 @@ void processEncoderRotation(short encoderIndex, short rotation) {
   for (int i = 0; i < ENCODER_ROTATION_JOY_0_BUTTONS_NUM + ENCODER_ROTATION_JOY_1_BUTTONS_NUM; i++) {
     if (encoderRotationToJoyButtons[i].encoderIndex == encoderIndex && encoderRotationToJoyButtons[i].direction == rotation && encoderRotationToJoyButtons[i].pushButtonValue == encoderPushButtons[encoderIndex].active && (currentButtonMode & encoderRotationToJoyButtons[i].buttonMode) == currentButtonMode) {
       if (!encoderRotationToJoyButtons[i].active) {
-        Joysticks[encoderRotationToJoyButtons[i].joyIndex].setButton(encoderRotationToJoyButtons[i].buttonNumber, 1);
+        setJoyButton(encoderRotationToJoyButtons[i].joyIndex, encoderRotationToJoyButtons[i].buttonNumber, 1);
         encoderRotationToJoyButtons[i].active = true;
         encoderRotationToJoyButtons[i].activation = (unsigned int)millis();
       }
@@ -723,7 +745,7 @@ void processEncoderRotation(short encoderIndex, short rotation) {
   }
 
   for (int i = 0; i < ENCODER_ROTATION_MIDI_COMMANDS_NUM; i++) {
-    if (encoderRotationToMidiCommands[i].encoderIndex == encoderIndex && encoderRotationToMidiCommands[i].pushButtonValue == encoderPushButtons[encoderIndex].active && (currentButtonMode & encoderRotationToMidiCommands[i].buttonMode) == currentButtonMode) {
+    if (encoderRotationToMidiCommands[i].encoderIndex == encoderIndex && (currentButtonMode & encoderRotationToMidiCommands[i].buttonMode) == currentButtonMode) {
       controlChange(encoderRotationToMidiCommands[i].channel, encoderRotationToMidiCommands[i].control, calculateEncoderVelocity(encoderIndex, rotation));
 
       MidiUSB.flush();
@@ -739,7 +761,7 @@ void processEncoderRotation(short encoderIndex, short rotation) {
 void deactivateEncoderButtons() {
   for (int i = 0; i < ENCODER_ROTATION_JOY_0_BUTTONS_NUM + ENCODER_ROTATION_JOY_1_BUTTONS_NUM; i++) {
     if (encoderRotationToJoyButtons[i].active && (unsigned int)millis() - encoderRotationToJoyButtons[i].activation >= ENCODER_BUTTON_PRESS_TIME) {
-      Joysticks[encoderRotationToJoyButtons[i].joyIndex].setButton(encoderRotationToJoyButtons[i].buttonNumber, 0);
+      setJoyButton(encoderRotationToJoyButtons[i].joyIndex, encoderRotationToJoyButtons[i].buttonNumber, 0);
       encoderRotationToJoyButtons[i].active = false;
     }
   }
@@ -748,7 +770,7 @@ void deactivateEncoderButtons() {
 void deactivateSwitchButtons() {
   for (int i = 0; i < JOY0_SWITCH_BUTTONS_NUM + JOY1_SWITCH_BUTTONS_NUM; i++) {
     if (twoWaySwitchEvents[i].active && (unsigned int)millis() - twoWaySwitchEvents[i].activation >= SWITCH_BUTTON_PRESS_TIME) {
-      Joysticks[twoWaySwitchEvents[i].joyIndex].setButton(twoWaySwitchEvents[i].buttonNumber, 0);
+      setJoyButton(twoWaySwitchEvents[i].joyIndex, twoWaySwitchEvents[i].buttonNumber, 0);
 
       noteOff(twoWaySwitchEvents[i].midiChannel, twoWaySwitchEvents[i].midiPitch, 0);
 
@@ -760,10 +782,7 @@ void deactivateSwitchButtons() {
 void deactivateEncoderPushButtons() {
   for (int i = 0; i < JOY0_ENCODER_PUSH_BUTTONS_NUM + JOY1_ENCODER_PUSH_BUTTONS_NUM; i++) {
     if (encoderPushButtonsEvents[i].active && (unsigned int)millis() - encoderPushButtonsEvents[i].activation >= SWITCH_BUTTON_PRESS_TIME) {
-      Joysticks[encoderPushButtonsEvents[i].joyIndex].setButton(encoderPushButtonsEvents[i].buttonNumber, 0);
-
-      //Midi
-      noteOff(encoderPushButtonsEvents[i].midiChannel, encoderPushButtonsEvents[i].midiPitch, 0);
+      setJoyButton(encoderPushButtonsEvents[i].joyIndex, encoderPushButtonsEvents[i].buttonNumber, 0);
 
       encoderPushButtonsEvents[i].active = false;
     }
